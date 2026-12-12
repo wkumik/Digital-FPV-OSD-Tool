@@ -43,8 +43,14 @@ Supports two formats:
 
 from __future__ import annotations
 import struct, re, bisect
+import logging
+import os
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Callable, Optional, List
+
+from _wtfos_header import MSPOSD_MAGIC, MSPOSD_CELLS, WtfosValidation, validate_wtfos_osd
+
+_log = logging.getLogger(__name__)
 
 # ── Ruby (standard) format constants ──────────────────────────────────────────
 
@@ -56,10 +62,8 @@ FRAME_SIZE      = 4 + CHARS_PER_FRAME * 2 # 2124  (u32 ts + 1060×u16)
 
 # ── MSPOSD format constants ──────────────────────────────────────────────────
 
-MSPOSD_MAGIC        = b'MSPOSD\x00'
 MSPOSD_MAX_COLS     = 60
 MSPOSD_MAX_ROWS     = 22
-MSPOSD_CELLS        = MSPOSD_MAX_COLS * MSPOSD_MAX_ROWS   # 1320
 MSPOSD_FRAME_HEADER = 8    # u32 frame_idx + u32 size
 MSPOSD_FRAME_SIZE   = MSPOSD_FRAME_HEADER + MSPOSD_CELLS * 2  # 2648
 
@@ -114,6 +118,7 @@ class OsdFile:
     timestamps: List[int]         = field(default_factory=list)  # ms, ascending
     grid_cols:  int               = GRID_COLS
     grid_rows:  int               = GRID_ROWS
+    header_validation: Optional[WtfosValidation] = None  # WTFOS v1 only
 
     @property
     def frame_count(self) -> int:
@@ -230,7 +235,7 @@ def _parse_msposd(raw: bytes, video_fps: float = 60.0) -> OsdFile:
     if char_w == 0 or char_h == 0:
         raise ValueError(f"Invalid MSPOSD grid: {char_w}x{char_h}")
 
-    data     = raw[hdr_size:]
+    data     = memoryview(raw)[hdr_size:]
     data_len = len(data)
     osd      = OsdFile(grid_cols=char_w, grid_rows=char_h)
 
@@ -388,12 +393,48 @@ def _parse_ruby(raw: bytes) -> OsdFile:
 
 # ── Main entry point ─────────────────────────────────────────────────────────
 
-def parse_osd(path: str, video_fps: float = 60.0) -> OsdFile:
+class WtfosValidationError(ValueError):
+    """The requested OSD could not be validated; do not export without it."""
+
+
+def parse_osd(path: str, video_fps: float = 60.0, *, expected_hd: bool = False,
+              log: Callable[[str], None] | None = None) -> OsdFile:
+    """Load an OSD read-only. expected_hd describes the source, not the font.
+
+    Ruby has no MSPOSD signature. Keep its separate layout detection, as well
+    as the legacy decoder for non-v1 MSPOSD files, outside the repair path.
+    """
     with open(path, 'rb') as f:
         raw = f.read()
 
-    # Auto-detect format by magic bytes
-    if raw[:7] == MSPOSD_MAGIC:
-        return _parse_msposd(raw, video_fps)
+    if not (raw.startswith(MSPOSD_MAGIC[:-1]) or MSPOSD_MAGIC.startswith(raw)):
+        return _parse_ruby(raw)
 
-    return _parse_ruby(raw)
+    raw, report = validate_wtfos_osd(raw, expected_hd=expected_hd)
+    bad = report.status == 'invalid' or not raw.startswith(MSPOSD_MAGIC)
+    prefix = f'[OSD] {os.path.basename(path)}: '
+
+    def notify(text: str, level: int) -> None:
+        _log.log(level, text)
+        if log is not None:
+            log(text)
+
+    if bad:
+        message = prefix + 'Validation failed: ' + report.messages[-1]
+        notify(message, logging.ERROR)
+        raise WtfosValidationError(message)
+
+    for detail in report.messages:
+        notify(prefix + detail, logging.WARNING if report.status == 'review' else logging.INFO)
+
+    if report.status == 'unsupported':
+        return _parse_msposd(raw, video_fps)  # No v1 repair or font override.
+
+    try:
+        osd = _parse_msposd(raw, video_fps)
+    except ValueError as e:
+        message = prefix + f'Cannot decode WTFOS v1: {e}. Original file preserved.'
+        notify(message, logging.ERROR)
+        raise WtfosValidationError(message) from e
+    osd.header_validation = report
+    return osd

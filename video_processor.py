@@ -35,6 +35,7 @@ import threading
 import time
 import tempfile
 from dataclasses import dataclass, replace as _dc_replace
+from functools import partial
 from typing import Optional, Callable
 
 try:
@@ -46,7 +47,7 @@ except ImportError:
 from pathlib import Path
 from subprocess_utils import _hidden_popen, _hidden_run
 from osd_renderer import OsdRenderer, OsdRenderConfig, _draw_srt_bar
-from osd_parser   import parse_osd, GRID_COLS, GRID_ROWS
+from osd_parser   import parse_osd, GRID_COLS, GRID_ROWS, WtfosValidationError
 from srt_parser   import parse_srt
 from widgets      import TelemetryFrame
 from font_loader  import load_font
@@ -245,7 +246,7 @@ class ProcessingConfig:
     crf:          int   = 23
     preset:       str   = "medium"
     font_folder:  Optional[str]  = None
-    prefer_hd:    bool  = True
+    prefer_hd:    Optional[bool] = None  # Font override; None uses the parsed OSD metadata
     scale:        float = 1.0
     offset_x:     int   = 0
     offset_y:     int   = 0
@@ -268,6 +269,7 @@ class ProcessingConfig:
     show_osd_grid: bool = True        # When False, MSP glyph grid is suppressed
                                       # (widgets + SRT bar still render).
     firmware:     str  = "INAV"       # FC type for OSD glyph decoding
+    expected_hd:  bool = False        # Known HD source setting, independent of font choice
 
 
 # ── GPU encoder detection ─────────────────────────────────────────────────────
@@ -688,7 +690,12 @@ def process_video(
     if config.osd_data is not None:
         osd_data = config.osd_data
     elif config.osd_file and os.path.isfile(config.osd_file):
-        try:    osd_data = parse_osd(config.osd_file)
+        log = partial(progress_callback, 0) if progress_callback is not None else None
+        try:
+            osd_data = parse_osd(config.osd_file, expected_hd=config.expected_hd, log=log)
+        except WtfosValidationError:
+            # Already logged by the parser. Never substitute a clean export for invalid v1 OSD.
+            raise
         except Exception as e:
             if progress_callback: progress_callback(0, f"⚠ OSD: {e}")
 
@@ -698,7 +705,13 @@ def process_video(
             if progress_callback: progress_callback(0, f"⚠ SRT: {e}")
 
     if config.font_folder and os.path.isdir(config.font_folder):
-        try:    font = load_font(Path(config.font_folder), prefer_hd=config.prefer_hd)
+        prefer_hd = config.prefer_hd
+        if prefer_hd is None:
+            validation = getattr(osd_data, "header_validation", None)
+            # Only confirmed SD overrides the historical HD font default.
+            prefer_hd = validation is None or validation.prefer_hd is not False
+        try:
+            font = load_font(Path(config.font_folder), prefer_hd=prefer_hd)
         except Exception as e:
             if progress_callback: progress_callback(0, f"⚠ Font: {e}")
 

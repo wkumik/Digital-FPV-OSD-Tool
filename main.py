@@ -6,6 +6,7 @@ Parse and overlay MSP-OSD data onto FPV DVR video footage.
 """
 
 import sys, os, math, threading, subprocess, json
+import logging
 
 # ── Windows: set AppUserModelID so taskbar shows our icon, not Python's ───────
 if sys.platform == "win32":
@@ -32,7 +33,7 @@ from PyQt6.QtGui import (QFont, QPixmap, QImage, QPainter, QColor, QIcon,
 
 
 from srt_parser    import parse_srt, SrtFile, SRT_FIELDS
-from osd_parser    import parse_osd, OsdFile, GRID_COLS, GRID_ROWS
+from osd_parser    import parse_osd, OsdFile, GRID_COLS, GRID_ROWS, WtfosValidationError
 from p1_osd_parser import detect_p1, parse_p1_osd, p1_to_osd_file
 from font_loader   import (fonts_by_firmware, load_font,
                            OsdFont, FIRMWARE_PREFIXES)
@@ -74,34 +75,60 @@ _OSD_OFFSET_MS = 0  # persisted OSD sync offset (ms)
 
 _COLORTRANS_SETTINGS: dict = {}  # loaded from settings.json "colortrans" key
 _WIDGET_SETTINGS:     list = []  # loaded from settings.json "widgets" key
+_WTFOS_HD_FOLDERS: set[str] = set()  # explicitly designated HD-only recording folders
+logger = logging.getLogger(__name__)
+
+
+def _wtfos_folder(osd_path: str) -> str:
+    # Use the actual sidecar's parent, not its filename or the video's directory.
+    return os.path.normcase(os.path.dirname(os.path.realpath(osd_path)))
+
+
+def _read_settings() -> dict:
+    try:
+        with open(_SETTINGS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise TypeError("Expected a JSON object in settings.json")
+    return data
+
 
 def _load_settings():
-    global _OSD_OFFSET_MS, _COLORTRANS_SETTINGS, _WIDGET_SETTINGS
+    global _OSD_OFFSET_MS, _COLORTRANS_SETTINGS, _WIDGET_SETTINGS, _WTFOS_HD_FOLDERS
     try:
-        with open(_SETTINGS_FILE) as f:
-            data = json.load(f)
+        data = _read_settings()
         S.set_ui_scale(float(data.get("ui_scale", 1.0)))
         _OSD_OFFSET_MS = int(data.get("osd_offset_ms", 0))
         _COLORTRANS_SETTINGS = data.get("colortrans", {})
         _WIDGET_SETTINGS     = data.get("widgets", []) or []
-    except Exception:
-        pass
+        folders = data.get("wtfos_hd_folders", [])
+        if not isinstance(folders, list):
+            folders = []
+        _WTFOS_HD_FOLDERS = {
+            os.path.normcase(os.path.normpath(p)) for p in folders
+            if isinstance(p, str) and os.path.isabs(p)
+        }
+    except (OSError, TypeError, ValueError, OverflowError) as exc:
+        _WTFOS_HD_FOLDERS = set()
+        logger.warning("Cannot load settings: %s", exc)
+
 
 def _save_settings(**extra):
     try:
-        data: dict = {}
-        try:
-            with open(_SETTINGS_FILE) as f:
-                data = json.load(f)
-        except Exception:
-            pass
+        data = _read_settings()
         data["ui_scale"]      = S.ui_scale()
         data["osd_offset_ms"] = _OSD_OFFSET_MS
         data.update(extra)
-        with open(_SETTINGS_FILE, "w") as f:
-            json.dump(data, f, indent=2)
-    except Exception:
-        pass
+        # Serialize before opening the file so invalid values cannot truncate it.
+        text = json.dumps(data, indent=2)
+        with open(_SETTINGS_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+        return True
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        logger.warning("Cannot save settings: %s", exc)
+        return False
 
 _load_settings()
 _build_styles()   # rebuild with the UI scale just loaded from settings
@@ -306,6 +333,7 @@ class MainWindow(QMainWindow):
         self.video_dur:  float = 0.0
         self.worker      = None
         self._font_db:   dict = {}
+        self._manual_hd_tiles = True  # restore the user's font choice for unrelated formats
         self.source_mbps: float = 0.0   # source video bitrate, set after loading
         self._dividers:    list = []   # legacy, kept for compat
         # Custom telemetry widgets — loaded from settings.json "widgets" key.
@@ -486,12 +514,30 @@ class MainWindow(QMainWindow):
         self.video_row.btn.clicked.connect(self._on_video)
         self.osd_row.btn.clicked.disconnect()
         self.osd_row.btn.clicked.connect(self._manual_osd)
+        self.osd_row.clr.clicked.connect(self._clear_osd)
         self.srt_row.btn.clicked.disconnect()
         self.srt_row.btn.clicked.connect(self._manual_srt)
 
         fgl.addWidget(self.video_row)
         fgl.addWidget(self.osd_row)
         fgl.addWidget(self.srt_row)
+        # The collapsible group toggles its direct children on expansion. Keep
+        # the recording-specific visibility of these two controls independent.
+        wtfos_box = QWidget()
+        wtfos_layout = QVBoxLayout(wtfos_box)
+        wtfos_layout.setContentsMargins(0, 0, 0, 0)
+        wtfos_layout.setSpacing(4)
+        self.wtfos_hd_folder = QCheckBox("Known HD WTFOS folder")
+        self.wtfos_hd_folder.setStyleSheet(f"color:{_T()['text']};font-size:{_fs(11)}px;")
+        self.wtfos_hd_folder.toggled.connect(self._on_wtfos_folder_toggled)
+        self.wtfos_hd_folder.hide()
+        wtfos_layout.addWidget(self.wtfos_hd_folder)
+        self.wtfos_status = QLabel()
+        self.wtfos_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.wtfos_status.setWordWrap(True)
+        self.wtfos_status.hide()
+        wtfos_layout.addWidget(self.wtfos_status)
+        fgl.addWidget(wtfos_box)
         ll.addWidget(fg)
 
         # ── OSD Font group ────────────────────────────────────────────────────
@@ -519,7 +565,7 @@ class MainWindow(QMainWindow):
         self.hd_check = QCheckBox("HD tiles")
         self.hd_check.setChecked(True)
         self.hd_check.setStyleSheet(f"color:{_T()['text']};font-size:11px;")
-        self.hd_check.stateChanged.connect(self._reload_font)
+        self.hd_check.toggled.connect(self._on_hd_tiles_toggled)
         self._custom_btn = QPushButton("+  Add Font")
         self._custom_btn.setStyleSheet(S.BTN_SEC)
         self._custom_btn.setFixedHeight(26)
@@ -1608,6 +1654,16 @@ class MainWindow(QMainWindow):
     def _on_style_changed(self):
         self._reload_font()
 
+    def _on_hd_tiles_toggled(self, checked):
+        self._manual_hd_tiles = checked
+        self._reload_font()
+
+    def _set_detected_tiles(self, prefer_hd):
+        # Auto-selection must not become the user's default for the next file.
+        self.hd_check.blockSignals(True)
+        self.hd_check.setChecked(self._manual_hd_tiles if prefer_hd is None else prefer_hd)
+        self.hd_check.blockSignals(False)
+
     def _reload_font(self):
         raw_name = self.style_combo.currentData()
         if not raw_name:
@@ -1675,9 +1731,7 @@ class MainWindow(QMainWindow):
             # Clear companion data from the previous flight so the map
             # doesn't show a stale track if the new video has no .srt/.osd.
             self.srt_data = None
-            self.osd_data = None
-            invalidate_track_caches()
-            self._refresh_map_box()
+            self._clear_osd()
             self._load_video(video)
         if osd: self._load_osd(osd)
         if srt: self._load_srt(srt)
@@ -1915,9 +1969,7 @@ class MainWindow(QMainWindow):
         if not p: return
         self.video_row.set_path(p)
         self.srt_data = None
-        self.osd_data = None
-        invalidate_track_caches()
-        self._refresh_map_box()
+        self._clear_osd()
         self._load_video(p)
         self._auto_detect(p, have_video=True)
 
@@ -2014,10 +2066,53 @@ class MainWindow(QMainWindow):
 
     ## _start_prefetch, _prefetch_frames — removed (now in PlayerController)
 
+    def _show_wtfos_result(self, folder=None, messages=()):
+        self.wtfos_hd_folder.blockSignals(True)
+        self.wtfos_hd_folder.setChecked(folder in _WTFOS_HD_FOLDERS)
+        self.wtfos_hd_folder.blockSignals(False)
+        self.wtfos_hd_folder.setVisible(folder is not None)
+        if folder is not None:
+            self.wtfos_hd_folder.setToolTip(
+                "Remember this exact folder for automatic header repair. Enable only if "
+                "its WTFOS recordings are known to use HD OSD, not mixed SD/HD.\n" + folder)
+        self.wtfos_status.setText("\n".join(messages))
+        self.wtfos_status.setVisible(bool(messages))
+
+    def _on_wtfos_folder_toggled(self, checked):
+        path = self.osd_row.path
+        if not path or self.osd_data is None or self.osd_data.header_validation is None:
+            return
+        folder = _wtfos_folder(path)
+        if checked:
+            _WTFOS_HD_FOLDERS.add(folder)
+        else:
+            _WTFOS_HD_FOLDERS.discard(folder)
+        saved = _save_settings(wtfos_hd_folders=sorted(_WTFOS_HD_FOLDERS))
+        self._load_osd(path)  # re-evaluate original bytes in either direction
+        if not saved:
+            self._st("Could not save the WTFOS folder setting; it applies only to this session.")
+
+    def _clear_osd(self):
+        self.osd_data = None
+        self.osd_row.set_path("")
+        self.osd_card.clear()
+        self._show_wtfos_result()
+        invalidate_track_caches()
+        self._refresh_map_box()
+        if self.hd_check.isChecked() != self._manual_hd_tiles:
+            self._set_detected_tiles(None)
+            self._reload_font()
+        self._refresh_preview()
+
     def _load_osd(self, path):
         try:
             fps = getattr(self, 'video_fps', 60.0) or 60.0
-            self.osd_data = parse_osd(path, video_fps=fps)
+            folder = _wtfos_folder(path)
+            self.osd_data = parse_osd(path, video_fps=fps,
+                                      expected_hd=folder in _WTFOS_HD_FOLDERS, log=self._st)
+            report = self.osd_data.header_validation
+            self._show_wtfos_result(folder if report else None, report.messages if report else ())
+            self._set_detected_tiles(report.prefer_hd if report else None)
             invalidate_track_caches()
             s = self.osd_data.stats
             self.osd_card.clear()
@@ -2035,10 +2130,16 @@ class MainWindow(QMainWindow):
             fw_map = {"Betaflight": "Betaflight", "INAV": "INAV",
                       "ArduPilot": "ArduPilot", "ARDU": "ArduPilot"}
             self._on_fw_changed(fw_map.get(fc, "Betaflight"))
-            self._st(f"✓ OSD: {self.osd_data.frame_count} frames  [{fc or 'Unknown FC'}]")
+            if not report:
+                self._st(f"✓ OSD: {self.osd_data.frame_count} frames  [{fc or 'Unknown FC'}]")
             self._refresh_map_box()
             self._refresh_preview()
         except Exception as e:
+            # Keep the failed selection for export validation, never the previous flight's OSD.
+            self._clear_osd()
+            self.osd_row.set_path(path)
+            if isinstance(e, WtfosValidationError):
+                self._show_wtfos_result(messages=(str(e),))
             self._st(f"✗ OSD: {e}")
 
     def _try_load_p1_osd(self, video_path):
@@ -3474,11 +3575,13 @@ class MainWindow(QMainWindow):
         upscale_target = _upscale_map.get(self.upscale_combo.currentIndex(), "")
 
         _out_path = self.out_row.path
+        osd_path = self.osd_row.path
 
         cfg = ProcessingConfig(
             input_video   = self.video_row.path,
             output_video  = _out_path,
-            osd_file      = self.osd_row.path or None,
+            osd_file      = osd_path or None,
+            expected_hd   = bool(osd_path and _wtfos_folder(osd_path) in _WTFOS_HD_FOLDERS),
             osd_data      = self.osd_data,        # pass in-memory OSD (covers P1 embedded)
             srt_file      = self.srt_row.path or None,
             codec         = codec,

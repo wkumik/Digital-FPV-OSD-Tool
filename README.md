@@ -63,6 +63,26 @@ brew install ffmpeg            # macOS
 
 ---
 
+## DJI / WTFOS v1 canvas detection
+
+Open or drop a video and its `.osd` as usual. VueOSD validates the frame records before choosing a font or drawing the preview and export. The **Files** panel shows the result. Correct HD and genuine SD headers are left alone.
+
+Some HD goggles write a 30×15 SD header but store 60×22 HD frames. **If you know a folder contains only HD WTFOS recordings**, open one of its `.osd` files and enable **Files → Known HD WTFOS folder** once. VueOSD rechecks the open file immediately and remembers that exact folder for future sessions (not its subfolders). Uncheck it to revoke the setting. Leave mixed or unknown folders unchecked: some SD recorders also store 1,320 characters per frame. Neither the filename, video resolution nor **HD tiles** authorizes repair.
+
+Only the known six-byte canvas field is replaced, in memory. The original `.osd`, video and SRT are not rewritten. Ambiguous files keep their declared grid and display a review notice. A malformed v1 file cannot be exported as a valid overlay. Ruby, MSPOSD v2 and embedded P1 recordings do not use the v1 repair.
+
+For unattended processing, set `expected_hd=True` in `ProcessingConfig` **only for a known HD source**; the default is `False`. For parser-only use:
+
+```python
+from osd_parser import parse_osd
+
+osd = parse_osd(osd_path, expected_hd=True, log=print)  # known HD source
+```
+
+The header regression tests generate files with the six reported sizes and frame counts. To also check the original recordings read-only, set `WTFOS_SAMPLE_DIR` to their folder and run `python -m unittest discover -s tests -p test_wtfos_header.py`.
+
+---
+
 ## Keyboard Shortcuts
 
 | Key | Action |
