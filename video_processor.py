@@ -35,6 +35,7 @@ import threading
 import time
 import tempfile
 from dataclasses import dataclass, replace as _dc_replace
+from functools import partial
 from typing import Optional, Callable
 
 try:
@@ -46,7 +47,7 @@ except ImportError:
 from pathlib import Path
 from subprocess_utils import _hidden_popen, _hidden_run
 from osd_renderer import OsdRenderer, OsdRenderConfig, _draw_srt_bar
-from osd_parser   import parse_osd, GRID_COLS, GRID_ROWS
+from osd_parser   import parse_osd, GRID_COLS, GRID_ROWS, WtfosValidationError
 from srt_parser   import parse_srt
 from widgets      import TelemetryFrame
 from font_loader  import load_font
@@ -245,7 +246,7 @@ class ProcessingConfig:
     crf:          int   = 23
     preset:       str   = "medium"
     font_folder:  Optional[str]  = None
-    prefer_hd:    bool  = True
+    prefer_hd:    Optional[bool] = None  # Font override; None uses the parsed OSD metadata
     scale:        float = 1.0
     offset_x:     int   = 0
     offset_y:     int   = 0
@@ -268,6 +269,7 @@ class ProcessingConfig:
     show_osd_grid: bool = True        # When False, MSP glyph grid is suppressed
                                       # (widgets + SRT bar still render).
     firmware:     str  = "INAV"       # FC type for OSD glyph decoding
+    expected_hd:  bool = False        # Known HD source setting, independent of font choice
 
 
 # ── GPU encoder detection ─────────────────────────────────────────────────────
@@ -687,8 +689,16 @@ def process_video(
     # Accept pre-parsed OSD data directly (e.g. P1 embedded OSD — no .osd file)
     if config.osd_data is not None:
         osd_data = config.osd_data
+        validation = getattr(osd_data, "header_validation", None)
+        if validation is not None and validation.status == "recovered" and progress_callback:
+            progress_callback(0, f"[OSD] {validation.messages[-1]}")
     elif config.osd_file and os.path.isfile(config.osd_file):
-        try:    osd_data = parse_osd(config.osd_file)
+        log = partial(progress_callback, 0) if progress_callback is not None else None
+        try:
+            osd_data = parse_osd(config.osd_file, expected_hd=config.expected_hd, log=log)
+        except WtfosValidationError:
+            # Already logged by the parser. Never substitute a clean export for invalid v1 OSD.
+            raise
         except Exception as e:
             if progress_callback: progress_callback(0, f"⚠ OSD: {e}")
 
@@ -698,7 +708,13 @@ def process_video(
             if progress_callback: progress_callback(0, f"⚠ SRT: {e}")
 
     if config.font_folder and os.path.isdir(config.font_folder):
-        try:    font = load_font(Path(config.font_folder), prefer_hd=config.prefer_hd)
+        prefer_hd = config.prefer_hd
+        if prefer_hd is None:
+            validation = getattr(osd_data, "header_validation", None)
+            # Only confirmed SD overrides the historical HD font default.
+            prefer_hd = validation is None or validation.prefer_hd is not False
+        try:
+            font = load_font(Path(config.font_folder), prefer_hd=prefer_hd)
         except Exception as e:
             if progress_callback: progress_callback(0, f"⚠ Font: {e}")
 
@@ -831,6 +847,12 @@ def _upscale_filter(target: str, fc_fmt, use_vaapi: bool, color_vf: str = "",
     return f"{src}[1:v]overlay=shortest=1,format={fc_fmt}[v]"
 
 
+def _output_frame_count(duration: float, fps: float) -> int:
+    # ffprobe reports duration to microseconds. Without one tick of tolerance,
+    # 215.983333 s at 60 fps becomes 12958.99998 and overlay=shortest drops a frame.
+    return max(1, int((duration + 1e-6) * fps))
+
+
 # ── Fast pipeline: OSD overlay ─────────────────────────────────────────────────
 
 def _overlay_pipeline(
@@ -890,7 +912,7 @@ def _overlay_pipeline(
             progress_callback(0, f"⚠ {osd_trimmed_warning}")
 
     # How many output frames we will write to the pipe (= trimmed video frame count)
-    n_out_frames = max(1, int(_t_dur * fps))
+    n_out_frames = _output_frame_count(_t_dur, fps)
 
     if progress_callback:
         progress_callback(3, f"{width}x{height} @ {fps}fps · {n_out_frames} frames · {enc_label}")
@@ -1176,7 +1198,7 @@ def _chroma_key_pipeline(
     _t_end   = config.trim_end   if config.trim_end   > 0.01 else duration
     _t_dur   = max(0.001, _t_end - _t_start)
 
-    n_out_frames = max(1, int(_t_dur * fps))
+    n_out_frames = _output_frame_count(_t_dur, fps)
 
     # OSD availability check
     osd_in_window = []
@@ -1368,7 +1390,7 @@ def _srt_only_pipeline(
 
     frame_idx    = 0
     t_offset_ms  = int(_t_start * 1000)   # SRT timestamps are absolute
-    total_trimmed = max(1, int(_t_dur * fps))
+    total_trimmed = _output_frame_count(_t_dur, fps)
     report_every = max(1, total_trimmed // 200)
     try:
         while True:

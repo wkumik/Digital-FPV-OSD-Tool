@@ -43,8 +43,15 @@ Supports two formats:
 
 from __future__ import annotations
 import struct, re, bisect
+import logging
+import os
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Callable, Optional, List
+
+from _wtfos_header import (MSPOSD_MAGIC, MSPOSD_CELLS, WtfosRecovery, WtfosValidation,
+                           recover_wtfos_osd, validate_wtfos_osd)
+
+_log = logging.getLogger(__name__)
 
 # ── Ruby (standard) format constants ──────────────────────────────────────────
 
@@ -56,10 +63,8 @@ FRAME_SIZE      = 4 + CHARS_PER_FRAME * 2 # 2124  (u32 ts + 1060×u16)
 
 # ── MSPOSD format constants ──────────────────────────────────────────────────
 
-MSPOSD_MAGIC        = b'MSPOSD\x00'
 MSPOSD_MAX_COLS     = 60
 MSPOSD_MAX_ROWS     = 22
-MSPOSD_CELLS        = MSPOSD_MAX_COLS * MSPOSD_MAX_ROWS   # 1320
 MSPOSD_FRAME_HEADER = 8    # u32 frame_idx + u32 size
 MSPOSD_FRAME_SIZE   = MSPOSD_FRAME_HEADER + MSPOSD_CELLS * 2  # 2648
 
@@ -114,6 +119,8 @@ class OsdFile:
     timestamps: List[int]         = field(default_factory=list)  # ms, ascending
     grid_cols:  int               = GRID_COLS
     grid_rows:  int               = GRID_ROWS
+    header_validation: Optional[WtfosValidation] = None  # WTFOS v1 only
+    incomplete_from_ms: Optional[int] = None  # exclusive cutoff for a recovered partial file
 
     @property
     def frame_count(self) -> int:
@@ -131,6 +138,9 @@ class OsdFile:
     def frame_at_time(self, time_ms: int) -> Optional[OsdFrame]:
         """Return the most recent OSD frame at or before time_ms."""
         if not self.timestamps:
+            return None
+        # Never extend a partial recording's first or last reading into missing footage.
+        if self.incomplete_from_ms is not None and not self.timestamps[0] <= time_ms < self.incomplete_from_ms:
             return None
         idx = bisect.bisect_right(self.timestamps, time_ms) - 1
         idx = max(0, min(idx, len(self.frames) - 1))
@@ -230,7 +240,7 @@ def _parse_msposd(raw: bytes, video_fps: float = 60.0) -> OsdFile:
     if char_w == 0 or char_h == 0:
         raise ValueError(f"Invalid MSPOSD grid: {char_w}x{char_h}")
 
-    data     = raw[hdr_size:]
+    data     = memoryview(raw)[hdr_size:]
     data_len = len(data)
     osd      = OsdFile(grid_cols=char_w, grid_rows=char_h)
 
@@ -269,8 +279,8 @@ def _parse_msposd(raw: bytes, video_fps: float = 60.0) -> OsdFile:
     if not osd.frames:
         raise ValueError("MSPOSD file contains no frames")
 
-    # Sort frames by timestamp — the first frame (stats screen) may have a
-    # higher frame_idx than the flight data that follows it.
+    # Some recordings start with a later index than the flight data that follows.
+    # For v1 this is allowed only by explicit timestamp-order recovery.
     osd.frames.sort(key=lambda f: f.time_ms)
     osd.timestamps.sort()
     # Re-index after sort
@@ -388,12 +398,59 @@ def _parse_ruby(raw: bytes) -> OsdFile:
 
 # ── Main entry point ─────────────────────────────────────────────────────────
 
-def parse_osd(path: str, video_fps: float = 60.0) -> OsdFile:
+class WtfosValidationError(ValueError):
+    """The requested OSD could not be validated; do not export without it."""
+
+    def __init__(self, message: str, recovery: WtfosRecovery | None = None):
+        super().__init__(message)
+        self.recovery = recovery
+
+
+def parse_osd(path: str, video_fps: float = 60.0, *, expected_hd: bool = False,
+              recovery: WtfosRecovery | None = None, log: Callable[[str], None] | None = None) -> OsdFile:
+    """Load an OSD read-only. expected_hd describes the source, not the font.
+    Recovery is a separate, file-specific opt-in; default validation stays strict.
+
+    Ruby has no MSPOSD signature. Keep its separate layout detection, as well
+    as the legacy decoder for non-v1 MSPOSD files, outside the repair path.
+    """
     with open(path, 'rb') as f:
         raw = f.read()
 
-    # Auto-detect format by magic bytes
-    if raw[:7] == MSPOSD_MAGIC:
-        return _parse_msposd(raw, video_fps)
+    if recovery is not None:
+        raw, report = recover_wtfos_osd(raw, recovery, expected_hd=expected_hd)
+    elif raw.startswith(MSPOSD_MAGIC[:-1]) or MSPOSD_MAGIC.startswith(raw):
+        raw, report = validate_wtfos_osd(raw, expected_hd=expected_hd)
+    else:
+        return _parse_ruby(raw)
+    bad = report.status == 'invalid' or not raw.startswith(MSPOSD_MAGIC)
+    prefix = f'[OSD] {os.path.basename(path)}: '
 
-    return _parse_ruby(raw)
+    def notify(text: str, level: int) -> None:
+        _log.log(level, text)
+        if log is not None:
+            log(text)
+
+    if bad:
+        message = prefix + 'Validation failed: ' + report.messages[-1]
+        notify(message, logging.ERROR)
+        raise WtfosValidationError(message, report.recovery)
+
+    for detail in report.messages:
+        notify(prefix + detail, logging.WARNING if report.status in ('review', 'recovered') else logging.INFO)
+
+    if report.status == 'unsupported':
+        return _parse_msposd(raw, video_fps)  # No v1 repair or font override.
+
+    try:
+        osd = _parse_msposd(raw, video_fps)
+        if report.status == 'recovered' and osd.frame_count != report.frame_count:
+            raise ValueError('Recovered frame count changed during decoding')
+    except ValueError as e:
+        message = prefix + f'Cannot decode WTFOS v1: {e}. Original file preserved.'
+        notify(message, logging.ERROR)
+        raise WtfosValidationError(message) from e
+    osd.header_validation = report
+    if report.excluded_index is not None and video_fps > 0:
+        osd.incomplete_from_ms = int(report.excluded_index * 1000.0 / video_fps)
+    return osd

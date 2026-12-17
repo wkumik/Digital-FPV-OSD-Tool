@@ -63,6 +63,33 @@ brew install ffmpeg            # macOS
 
 ---
 
+## DJI / WTFOS v1 canvas detection
+
+Open or drop a video and its `.osd` as usual. VueOSD validates the frame records before choosing a font or drawing the preview and export. The **Files** panel shows the result. Correct HD and genuine SD headers are left alone.
+
+Some HD goggles write a 30×15 SD header but store 60×22 HD frames. **If you know a folder contains only HD WTFOS recordings**, open one of its `.osd` files and enable **Files → Known HD WTFOS folder** once. VueOSD rechecks the open file immediately and remembers that exact folder for future sessions (not its subfolders). Uncheck it to revoke the setting. Leave mixed or unknown folders unchecked: some SD recorders also store 1,320 characters per frame. Neither the filename, video resolution nor **HD tiles** authorizes repair.
+
+Only the known six-byte canvas field is replaced, in memory. The original `.osd`, video and SRT are not rewritten. Ambiguous files keep their declared grid and display a review notice. Malformed v1 recordings block normal export, even in a known HD folder. Ruby, MSPOSD v2 and embedded P1 recordings do not use the v1 repair.
+
+For unattended processing, set `expected_hd=True` in `ProcessingConfig` **only for a known HD source**; the default is `False`. For parser-only use:
+
+```python
+from osd_parser import parse_osd
+
+osd = parse_osd(osd_path, expected_hd=True, log=print)  # known HD source
+```
+
+### Optional recovery for a single recording
+
+If validation fails, **Files** may offer one of two unchecked options. Both apply only to the current preview and export. Uncheck to return to strict validation. Opening another file or reopening the recording resets recovery; neither option changes folder settings or writes to the source.
+
+- **Confirm HD: use complete frames** — only select this if the recording used HD OSD. When the final 1,320-cell payload is incomplete but the preceding HD-sized records are intact and ordered, VueOSD excludes that last record in memory. It validates the complete frames again and corrects the known SD header if needed. The recovered OSD starts at the first complete timestamp and stops at the incomplete record rather than freezing the last reading over the rest of the video. Missing characters are not reconstructed.
+- **Use all frames in timestamp order** — for a correct HD header and complete HD records where only the first index is out of order. The remaining indices must increase strictly, and the first must fall within their range without a duplicate. VueOSD plays all frames with their original timestamps and glyphs.
+
+The header regression tests generate synthetic recordings. To also check available originals read-only, set `WTFOS_SAMPLE_DIR` to their folder and run `python -m unittest discover -s tests -p test_wtfos_header.py -v`. Missing reference files are reported as skipped; at least one named sample must be present. Only `.osd` files are needed. Keep private recordings outside the checkout.
+
+---
+
 ## Keyboard Shortcuts
 
 | Key | Action |
