@@ -689,6 +689,9 @@ def process_video(
     # Accept pre-parsed OSD data directly (e.g. P1 embedded OSD — no .osd file)
     if config.osd_data is not None:
         osd_data = config.osd_data
+        validation = getattr(osd_data, "header_validation", None)
+        if validation is not None and validation.status == "recovered" and progress_callback:
+            progress_callback(0, f"[OSD] {validation.messages[-1]}")
     elif config.osd_file and os.path.isfile(config.osd_file):
         log = partial(progress_callback, 0) if progress_callback is not None else None
         try:

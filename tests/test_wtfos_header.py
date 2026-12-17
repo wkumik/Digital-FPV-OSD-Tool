@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2024-2025 VueOSD — https://github.com/wkumik/Digital-FPV-OSD-Tool
 """WTFOS header regressions. All fixtures are synthetic unless WTFOS_SAMPLE_DIR
-is explicitly set to a directory containing the six named .osd recordings.
+is explicitly set to a directory containing original .osd recordings.
 """
 
 import os
@@ -11,8 +11,8 @@ from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from _wtfos_header import validate_wtfos_osd
-from osd_parser import parse_osd
+from _wtfos_header import WtfosRecovery, recover_wtfos_osd, validate_wtfos_osd
+from osd_parser import WtfosValidationError, parse_osd
 
 _MAGIC = b'MSPOSD\0'
 # Bytes 9:15: active cols/rows, tile width/height, little-endian x offset.
@@ -22,12 +22,17 @@ _RECORD = struct.Struct('<II')
 
 # The labels identify size/count regressions, not the contents of our fixtures.
 _CASES = (
+    ('DJIG0239', 6_024_218, 2275, 'repaired'),
     ('DJIG0244', 2_083_994, 787, 'hd'),
     ('DJIG0245', 6_156_618, 2325, 'repaired'),
     ('DJIG0246', 5_211_282, 1968, 'repaired'),
     ('DJIG0252', 1_480_250, 559, 'repaired'),
     ('DJIG0255', 7_215_818, 2725, 'repaired'),
     ('DJIG0256', 5_918_298, 2235, 'repaired'),
+)
+_RECOVERY_CASES = (
+    ('DJIG0240', 3_145_728, 1187, WtfosRecovery.COMPLETE_HD_FRAMES),
+    ('DJIG0254', 6_792_138, 2565, WtfosRecovery.TIMESTAMP_ORDER),
 )
 
 
@@ -66,7 +71,7 @@ class _ValidationCase(unittest.TestCase):
     def assert_report(self, report, status, count):
         self.assertEqual(report.status, status)
         self.assertEqual(report.frame_count, count)
-        self.assertIs(report.prefer_hd, {'hd': True, 'repaired': True, 'sd': False}.get(status))
+        self.assertIs(report.prefer_hd, {'hd': True, 'repaired': True, 'recovered': True, 'sd': False}.get(status))
         self.assertIsInstance(report.messages, tuple)
         self.assertTrue(report.messages)
         for message in report.messages:
@@ -100,12 +105,84 @@ class WtfosHeaderTest(_ValidationCase):
                 raw = _synthetic(_HD if status == 'hd' else _SD, count)
                 self.assert_regression(raw, size, count, status)
 
+    def assert_recovery_regression(self, raw, size, count, mode):
+        self.assertEqual(len(raw), size)
+        truncated = mode is WtfosRecovery.COMPLETE_HD_FRAMES
+        self.assertEqual(raw[9:15], _SD if truncated else _HD)
+        for known in (False, True):
+            original, strict = validate_wtfos_osd(raw, expected_hd=known)
+            self.assertIs(original, raw)
+            self.assert_report(strict, 'invalid', count if truncated else 1)
+            self.assertIs(strict.recovery, mode)
+        output, report = recover_wtfos_osd(raw, mode, expected_hd=truncated)
+        self.assert_report(report, 'recovered', count)
+        self.assertIs(report.recovery, mode)
+        if truncated:
+            self.assertIn('114 bytes missing', report.messages[0])
+            self.assertEqual(report.excluded_index, 8177)
+            self.assertEqual(len(output), 18 + count * 2648)
+            self.assertEqual(output[:15], raw[:9] + _HD)
+            self.assertTrue(memoryview(output)[15:] == memoryview(raw)[15:len(output)])
+            self.assert_preserved(output, 'hd', count)
+        else:
+            self.assertIn('70 to 5 at record 2', report.messages[0])
+            self.assertIs(output, raw, 'timestamp recovery must not rewrite any bytes')
+
+    def test_synthetic_recovery_regressions(self):
+        for stem, size, count, mode in _RECOVERY_CASES:
+            with self.subTest(stem=stem):
+                if mode is WtfosRecovery.COMPLETE_HD_FRAMES:
+                    raw = _synthetic(_SD, count) + _record(8177, _HD_B)[:-114]
+                else:
+                    raw = _v1(_HD) + _record(70, _HD_A) + b''.join(
+                        _record(5 + i * 3, _HD_B) for i in range(count - 1))
+                self.assert_recovery_regression(raw, size, count, mode)
+
     @unittest.skipUnless(os.environ.get('WTFOS_SAMPLE_DIR'), 'WTFOS_SAMPLE_DIR not set')
     def test_opt_in_recordings_read_only(self):
         directory = Path(os.environ['WTFOS_SAMPLE_DIR'])
-        for stem, size, count, status in _CASES:
+        checked = 0
+        for stem, size, count, status in (*_CASES, *_RECOVERY_CASES):
             with self.subTest(stem=stem):
-                self.assert_regression((directory / f'{stem}.osd').read_bytes(), size, count, status)
+                path = directory / f'{stem}.osd'
+                if not path.is_file():
+                    self.skipTest(f'{path.name} not provided')
+                checked += 1
+                if isinstance(status, WtfosRecovery):
+                    self.assert_recovery_regression(path.read_bytes(), size, count, status)
+                else:
+                    self.assert_regression(path.read_bytes(), size, count, status)
+        self.assertGreater(checked, 0, 'WTFOS_SAMPLE_DIR has no recognized recording fixtures')
+
+    def test_recovery_refuses_other_damage_wrong_mode_and_unconfirmed_sd(self):
+        head = _record(70, _HD_A)
+        early = _record(5, _HD_B)
+        end = _record(80, _HD_A)
+        for label, raw in (
+                ('no complete frames', _v1(_SD) + head[:-114]),
+                ('unknown grid', _v1(bytes(6)) + head + end[:-114]),
+                ('partial frame header', _v1(_SD) + head + end[:7]),
+                ('overclaimed size', _v1(_SD) + head + _RECORD.pack(80, 0xFFFFFFFF)),
+                ('mixed prefix', _v1(_SD) + _record(2, _SD_PAYLOAD) + head + end[:-114]),
+                ('reversal with SD header', _v1(_SD) + head + early + end),
+                ('truncated and reversed', _v1(_HD) + head + early + end[:-1]),
+                ('another reversal', _v1(_HD) + head + early + end + head),
+                ('late mixed counts', _v1(_HD) + head + early + _record(77, _SD_PAYLOAD) + end),
+                ('duplicate timestamp', _v1(_HD) + head + early + head + end),
+                ('first timestamp outside flight', _v1(_HD) + head + early + _record(6, _HD_A))):
+            with self.subTest(label=label):
+                _, failure = validate_wtfos_osd(raw, expected_hd=True)
+                self.assertEqual(failure.status, 'invalid')
+                self.assertIsNone(failure.recovery)
+                for mode in WtfosRecovery:
+                    output, report = recover_wtfos_osd(raw, mode, expected_hd=True)
+                    self.assertIs(output, raw)
+                    self.assertEqual(report.status, 'invalid')
+        truncated = _v1(_SD) + head + end[:-114]
+        for mode, known in ((WtfosRecovery.COMPLETE_HD_FRAMES, False), (WtfosRecovery.TIMESTAMP_ORDER, True)):
+            output, report = recover_wtfos_osd(truncated, mode, expected_hd=known)
+            self.assertIs(output, truncated)
+            self.assertEqual(report.status, 'invalid')
 
     def test_report_is_frozen(self):
         _, report = validate_wtfos_osd(_synthetic(_HD, 1))
@@ -220,6 +297,35 @@ class ParseOsdHeaderTest(_ValidationCase):
         with self.assertRaises(ValueError):
             parse_osd(str(self.path), video_fps=25, expected_hd=True)
         self.assertTrue(self.path.read_bytes() == raw)
+
+    def test_complete_prefix_does_not_freeze_telemetry_outside_its_interval(self):
+        raw = _v1(_SD) + _record(766, _HD_A) + _record(8170, _HD_B) + _record(8177, _HD_A)[:-114]
+        self.path.write_bytes(raw)
+        with self.assertLogs('osd_parser', level='WARNING'):
+            osd = parse_osd(str(self.path), video_fps=60, expected_hd=True,
+                            recovery=WtfosRecovery.COMPLETE_HD_FRAMES)
+        self.assert_report(osd.header_validation, 'recovered', 2)
+        self.assertEqual(osd.timestamps, [12766, 136166])
+        self.assertIsNone(osd.frame_at_time(12765))
+        self.assertIs(osd.frame_at_time(12766), osd.frames[0])
+        self.assertIs(osd.frame_at_time(136282), osd.frames[1])
+        self.assertIsNone(osd.frame_at_time(136283))
+        self.assertIsNone(osd.frame_at_time(140000))
+        self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_explicit_timestamp_recovery_keeps_the_glyphs_with_their_indices(self):
+        raw = _v1(_HD) + _record(70, _HD_A) + _record(5, _HD_B) + _record(80, _HD_B)
+        self.path.write_bytes(raw)
+        with self.assertLogs('osd_parser', level='ERROR'), self.assertRaises(WtfosValidationError) as error:
+            parse_osd(str(self.path), expected_hd=True)
+        self.assertIs(error.exception.recovery, WtfosRecovery.TIMESTAMP_ORDER)
+        with self.assertLogs('osd_parser', level='WARNING'):
+            osd = parse_osd(str(self.path), video_fps=25, recovery=error.exception.recovery)
+        self.assert_report(osd.header_validation, 'recovered', 3)
+        self.assertEqual(osd.timestamps, [200, 2800, 3200])
+        self.assertEqual([(f.time_ms, f.char_at(21, 59)) for f in osd.frames],
+                         [(200, 0x32A), (2800, 0x2FE), (3200, 0x32A)])
+        self.assertEqual(self.path.read_bytes(), raw)
 
     def test_v2_is_still_decoded_without_v1_repair(self):
         self.path.write_bytes(_v2(_SD) + _record(10, _HD_A))

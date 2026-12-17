@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import ANY, patch, sentinel
 
+from _wtfos_header import WtfosRecovery
 from osd_parser import WtfosValidationError, parse_osd
 
 try:
@@ -122,6 +123,23 @@ class WtfosExportTest(unittest.TestCase):
         self.assert_renderer(_v1(_HD, _FULL_RECORD)[:-1], 30, 15, True, self.progress)
         self.assertEqual(self.messages, [])
         self.assertEqual(loaded.read_bytes(), original)
+
+    def test_explicit_recovery_exports_the_same_frames_as_preview_and_warns(self):
+        for mode, raw, count in (
+            (WtfosRecovery.COMPLETE_HD_FRAMES, _v1(_SD, _FULL_RECORD, _record(9, 1320)[:-114]), 1),
+            (WtfosRecovery.TIMESTAMP_ORDER, _v1(_HD, _FULL_RECORD, _record(5, 1320), _record(9, 1320)), 3),
+        ):
+            with self.subTest(mode=mode):
+                self.path.write_bytes(raw)
+                with self.assertLogs('osd_parser', level='WARNING'):
+                    preview = parse_osd(str(self.path), expected_hd=True, recovery=mode)
+                self.cfg.osd_data = preview
+                self.messages.clear()
+                with patch.object(vp, '_overlay_pipeline', wraps=vp._overlay_pipeline) as overlay:
+                    self.assert_renderer(raw, 60, 22, True, self.progress)
+                self.assertIs(overlay.call_args.args[2], preview)
+                self.assertEqual(preview.frame_count, count)
+                self.assertIn('[OSD] Recovery:', self.messages[0][1])
 
     def test_invalid_v1_stops_before_font_probe_renderer_or_clean_fallback(self):
         self.cfg.expected_hd = True

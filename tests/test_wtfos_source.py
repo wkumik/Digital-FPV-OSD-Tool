@@ -67,6 +67,8 @@ class WtfosSourceTest(unittest.TestCase):
                 self.wtfos_status = main.QLabel(self)
                 self.hd_check = main.QCheckBox(self)
                 self.wtfos_hd_folder = main.QCheckBox(self)
+                self.wtfos_recover = main.QCheckBox(self)
+                self.wtfos_recover.toggled.connect(self._on_wtfos_recovery_toggled)
                 self.hd_check.toggled.connect(self._on_hd_tiles_toggled)
                 self.wtfos_hd_folder.toggled.connect(self._on_wtfos_folder_toggled)
                 self.wtfos_hd_folder.hide()
@@ -77,6 +79,7 @@ class WtfosSourceTest(unittest.TestCase):
             _clear_osd = main.MainWindow._clear_osd
             _show_wtfos_result = main.MainWindow._show_wtfos_result
             _on_wtfos_folder_toggled = main.MainWindow._on_wtfos_folder_toggled
+            _on_wtfos_recovery_toggled = main.MainWindow._on_wtfos_recovery_toggled
             _set_detected_tiles = main.MainWindow._set_detected_tiles
             _on_hd_tiles_toggled = main.MainWindow._on_hd_tiles_toggled
 
@@ -108,6 +111,7 @@ class WtfosSourceTest(unittest.TestCase):
         self.assertEqual((osd.grid_cols, osd.grid_rows), grid)
         self.assertEqual(self.view.wtfos_hd_folder.isChecked(), status == "repaired")
         self.assertFalse(self.view.wtfos_hd_folder.isHidden())
+        self.assertTrue(self.view.wtfos_recover.isHidden())
         self.assertFalse(self.view.wtfos_status.isHidden())
         self.assertEqual(self.view.wtfos_status.text(), "\n".join(osd.header_validation.messages))
         return osd
@@ -161,6 +165,63 @@ class WtfosSourceTest(unittest.TestCase):
         self.assert_result("review", (30, 15))
 
 
+    def test_confirm_hd_recovery_is_reversible_and_does_not_grant_folder_trust(self):
+        incomplete = _FLIGHT + struct.pack('<II', 9, _CELLS) + bytes(2 * _CELLS - 114)
+        with self.assertLogs('osd_parser', level='ERROR'):
+            path = self.load('mixed/bad.osd', incomplete)
+        self.assertIsNone(self.view.osd_data)
+        self.assertIn('114 bytes missing', self.view.wtfos_status.text())
+        self.assertFalse(self.view.wtfos_recover.isHidden())
+        self.assertFalse(self.view.wtfos_recover.isChecked())
+        self.assertIn('Confirm HD', self.view.wtfos_recover.text())
+        with self.assertLogs('osd_parser', level='WARNING'):
+            self.view.wtfos_recover.setChecked(True)
+        osd = self.view.osd_data
+        if osd is None or osd.header_validation is None:
+            self.fail('Expected recovered OSD')
+        self.assertEqual(osd.header_validation.status, 'recovered')
+        self.assertEqual(osd.frame_count, 1)
+        self.assertEqual(osd.frames[0].char_at(21, 59), 0x141)
+        self.assertTrue(self.view.hd_check.isChecked())
+        self.assertTrue(self.view.wtfos_recover.isChecked())
+        self.assertTrue(self.view.wtfos_hd_folder.isHidden())
+        self.assertIn('excluded', self.view.wtfos_status.text())
+        with self.assertLogs('osd_parser', level='ERROR'):
+            self.view.wtfos_recover.setChecked(False)
+        self.assertIsNone(self.view.osd_data)
+        self.assertFalse(self.view.hd_check.isChecked())
+        self.assertEqual(path.read_bytes(), incomplete)
+        self.load('mixed/next.osd')
+        self.assert_result('review', (30, 15))
+        self.assertFalse(self.settings.exists())
+
+    def test_timestamp_recovery_is_not_reused_even_in_a_known_hd_folder(self):
+        self.load('known/flight.osd')
+        self.view.wtfos_hd_folder.setChecked(True)
+        settings = self.settings.read_bytes()
+        raw = (_FLIGHT[:9] + bytes.fromhex('3c 16 18 24 00 00') + _FLIGHT[15:]
+               + struct.pack('<II', 5, _CELLS) + bytes(2 * _CELLS)
+               + struct.pack('<II', 10, _CELLS) + bytes(2 * _CELLS))
+        with self.assertLogs('osd_parser', level='ERROR'):
+            path = self.load('known/out-of-order.osd', raw)
+        self.assertIsNone(self.view.osd_data)
+        self.assertIn('timestamp order', self.view.wtfos_recover.text())
+        with self.assertLogs('osd_parser', level='WARNING'):
+            self.view.wtfos_recover.setChecked(True)
+        osd = self.view.osd_data
+        if osd is None:
+            self.fail('Expected timestamp-order recovery')
+        self.assertEqual(osd.timestamps, [83, 116, 166])
+        self.assertEqual(osd.frames[1].char_at(21, 59), 0x141)
+        self.assertEqual(path.read_bytes(), raw)
+        with self.assertLogs('osd_parser', level='ERROR'):
+            self.load('known/next.osd', raw)
+        self.assertIsNone(self.view.osd_data)
+        self.assertFalse(self.view.wtfos_recover.isChecked())
+        self.view._clear_osd()
+        self.assertTrue(self.view.wtfos_recover.isHidden())
+        self.assertEqual(self.settings.read_bytes(), settings)
+
     def test_invalid_selection_clears_last_flight(self):
         self.load("known/good.osd")
         self.view.wtfos_hd_folder.setChecked(True)
@@ -174,6 +235,7 @@ class WtfosSourceTest(unittest.TestCase):
         self.assertTrue(self.view.wtfos_hd_folder.isHidden())
         self.assertFalse(self.view.wtfos_hd_folder.isChecked())
         self.assertFalse(self.view.wtfos_status.isHidden())
+        self.assertTrue(self.view.wtfos_recover.isHidden())
         self.assertIn(failed.name, self.view.wtfos_status.text())
         self.assertIn("truncated", self.view.wtfos_status.text().lower())
 
