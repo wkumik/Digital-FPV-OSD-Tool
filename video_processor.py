@@ -847,6 +847,12 @@ def _upscale_filter(target: str, fc_fmt, use_vaapi: bool, color_vf: str = "",
     return f"{src}[1:v]overlay=shortest=1,format={fc_fmt}[v]"
 
 
+def _output_frame_count(duration: float, fps: float) -> int:
+    # ffprobe reports duration to microseconds. Without one tick of tolerance,
+    # 215.983333 s at 60 fps becomes 12958.99998 and overlay=shortest drops a frame.
+    return max(1, int((duration + 1e-6) * fps))
+
+
 # ── Fast pipeline: OSD overlay ─────────────────────────────────────────────────
 
 def _overlay_pipeline(
@@ -906,7 +912,7 @@ def _overlay_pipeline(
             progress_callback(0, f"⚠ {osd_trimmed_warning}")
 
     # How many output frames we will write to the pipe (= trimmed video frame count)
-    n_out_frames = max(1, int(_t_dur * fps))
+    n_out_frames = _output_frame_count(_t_dur, fps)
 
     if progress_callback:
         progress_callback(3, f"{width}x{height} @ {fps}fps · {n_out_frames} frames · {enc_label}")
@@ -1192,7 +1198,7 @@ def _chroma_key_pipeline(
     _t_end   = config.trim_end   if config.trim_end   > 0.01 else duration
     _t_dur   = max(0.001, _t_end - _t_start)
 
-    n_out_frames = max(1, int(_t_dur * fps))
+    n_out_frames = _output_frame_count(_t_dur, fps)
 
     # OSD availability check
     osd_in_window = []
@@ -1384,7 +1390,7 @@ def _srt_only_pipeline(
 
     frame_idx    = 0
     t_offset_ms  = int(_t_start * 1000)   # SRT timestamps are absolute
-    total_trimmed = max(1, int(_t_dur * fps))
+    total_trimmed = _output_frame_count(_t_dur, fps)
     report_every = max(1, total_trimmed // 200)
     try:
         while True:

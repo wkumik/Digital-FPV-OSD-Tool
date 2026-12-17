@@ -45,6 +45,19 @@ _FULL_RECORD = _record(7, 60 * 22, (3, 7, 0x141), (18, 41, 0x2AB))
 _SD_RECORD = _record(7, 30 * 15, (3, 7, 0x141))
 
 
+class ExportFrameCountTest(unittest.TestCase):
+    def test_microsecond_probe_durations_keep_the_last_frame(self):
+        for duration, count in ((244.333333, 14660), (140.100000, 8406), (253.083333, 15185),
+                                (215.983333, 12959), (262.083333, 15725)):
+            with self.subTest(duration=duration):
+                self.assertEqual(vp._output_frame_count(duration, 60.0), count)
+
+    def test_partial_trim_still_rounds_down_and_short_clips_keep_one_frame(self):
+        self.assertEqual(vp._output_frame_count(1.999, 60.0), 119)
+        self.assertEqual(vp._output_frame_count(1.0, 25.0), 25)
+        self.assertEqual(vp._output_frame_count(0.001, 60.0), 1)
+
+
 @unittest.skipUnless(vp.PIL_OK, "Pillow is not installed")
 class WtfosExportTest(unittest.TestCase):
     def setUp(self):
